@@ -42,6 +42,7 @@ import {
 import gameContext from "../../contexts/gameContext";
 import { subscribeToEvent, unsubscribeFromEvent } from "../../utils/events";
 import { parseWebSocketJson } from "../../utils/websocket";
+import { isOfferBacked, whyOfferCannotBeBought } from "../../utils/tradeBacking";
 import { useModal } from "../common/useModal";
 import FileSaver from "file-saver";
 import { Spacer } from "../common/Spacer";
@@ -92,6 +93,7 @@ export const autoSizeStrategy: SizeColumnsToContentStrategy = {
 };
 
  const requestQueueGetNames = new RequestQueueWithPromise(4);
+const requestQueueOfferChecks = new RequestQueueWithPromise(4);
 
 
 export const TradeOffers: React.FC<any> = ({
@@ -159,9 +161,25 @@ export const TradeOffers: React.FC<any> = ({
   const socketPresenceRef = useRef(null);
   const [selectedOffer, setSelectedOffer] = useState<any>(null);
   const [selectedOffers, setSelectedOffers] = useState<any>([]);
+  // Drop selected offers that left the list, so a hidden offer can't be bought.
+  useEffect(() => {
+    const shown = new Set(
+      offersWithoutOngoing.map((item) => item.qortalAtAddress)
+    );
+    setSelectedOffers((prev) => {
+      const kept = prev.filter((item) => shown.has(item?.qortalAtAddress));
+      return kept.length === prev.length ? prev : kept;
+    });
+  }, [offersWithoutOngoing]);
   const [record, setRecord] = useState(null);
   const tradePresenceTxns = useRef<any[]>([]);
   const offeringTrades = useRef<any[]>([]);
+  // Last qortBalance the node gave for each offer's AT: the offers socket
+  // doesn't send it.
+  const offerBalances = useRef<Record<string, unknown>>({});
+  const balanceLookups = useRef(new Set<string>());
+  const isRefreshingBalances = useRef(false);
+  const [hiddenUnbackedCount, setHiddenUnbackedCount] = useState(0);
   const blockedTradesList = useRef([]);
   const gridRef = useRef<any>(null);
   const [openShowOfferDetails, setOpenShowOfferDetails] = useState(null);
@@ -243,7 +261,9 @@ export const TradeOffers: React.FC<any> = ({
       socketRef.current = null;
     }
     offeringTrades.current = [];
+    offerBalances.current = {};
     setOffers([]);
+    setHiddenUnbackedCount(0);
     setSelectedOffer(null);
     if(gridRef.current){
    gridRef.current?.api?.refreshCells({ force: true });
@@ -519,7 +539,19 @@ const columnDefs: ColDef[] = useMemo(() => {
       });
 
       if (tradesPresenceCleaned) {
-        updateGridData(tradesPresenceCleaned);
+        // List only offers whose AT holds the QORT it advertises.
+        const backedOffers = [];
+        let unbackedCount = 0;
+        for (const offer of tradesPresenceCleaned) {
+          const qortBalance = offerBalances.current[offer.qortalAtAddress];
+          if (isOfferBacked({ qortAmount: offer.qortAmount, qortBalance })) {
+            backedOffers.push(offer);
+          } else if (qortBalance !== undefined) {
+            unbackedCount++;
+          }
+        }
+        setHiddenUnbackedCount(unbackedCount);
+        updateGridData(backedOffers);
       }
     };
 
@@ -607,6 +639,9 @@ const columnDefs: ColDef[] = useMemo(() => {
         acctName: item.acctName
       }));
       if(selectedCoinRef.current !== selectedCoin) return
+      data.forEach((item) => {
+        offerBalances.current[item.qortalAtAddress] = item.qortBalance;
+      });
       offeringTrades.current = [
         ...transformed?.filter(
           (coin) => coin?.foreignBlockchain === selectedCoin && coin?.mode === 'OFFERING'
@@ -618,6 +653,94 @@ const columnDefs: ColDef[] = useMemo(() => {
       console.error(error)
     } 
   },[]);
+
+  // The offers socket sends an offer only when its mode changes, and without
+  // its balance. Balances come from the node: the whole list every 150 s and
+  // when the socket brings many unknown offers, one AT at a time otherwise.
+  const refreshOfferBalances = async (coin) => {
+    if (isRefreshingBalances.current) return;
+    isRefreshingBalances.current = true;
+    try {
+      const response = await fetch(
+        `/crosschain/tradeoffers?foreignBlockchain=${coin}`
+      );
+      const data = await response.json();
+      if (selectedCoinRef.current !== coin || !Array.isArray(data)) return;
+      data.forEach((item) => {
+        offerBalances.current[item.qortalAtAddress] = item.qortBalance;
+      });
+      processOffersWithPresence();
+    } catch (error) {
+      console.error(error);
+    } finally {
+      isRefreshingBalances.current = false;
+    }
+  };
+
+  const lookUpOfferBalance = (atAddress, coin) => {
+    if (balanceLookups.current.has(atAddress)) return;
+    balanceLookups.current.add(atAddress);
+    requestQueueOfferChecks
+      .enqueue(() =>
+        fetch(`/crosschain/trade/${encodeURIComponent(atAddress)}`).then(
+          (response) => response.json()
+        )
+      )
+      .then((trade) => {
+        if (selectedCoinRef.current !== coin) return;
+        if (trade?.qortalAtAddress !== atAddress) return;
+        offerBalances.current[atAddress] = trade.qortBalance;
+        processOffersWithPresence();
+      })
+      .catch((error) => console.error(error))
+      .finally(() => balanceLookups.current.delete(atAddress));
+  };
+
+  const checkOfferBalances = (atAddresses, coin) => {
+    const unknown = atAddresses.filter(
+      (atAddress) => offerBalances.current[atAddress] === undefined
+    );
+    if (unknown.length > 10) {
+      refreshOfferBalances(coin);
+    } else {
+      unknown.forEach((atAddress) => lookUpOfferBalance(atAddress, coin));
+    }
+  };
+
+  // Reads each offer again from the node right before a buy. Returns the
+  // offers that can't be bought, each with the reason.
+  const checkOffersBeforeBuy = async (offersToBuy, coin) => {
+    const checks = await Promise.all(
+      offersToBuy.map((offer) =>
+        requestQueueOfferChecks.enqueue(async () => {
+          const atAddress = encodeURIComponent(offer.qortalAtAddress);
+          try {
+            const [tradeResponse, atResponse] = await Promise.all([
+              fetch(`/crosschain/trade/${atAddress}`, { cache: "no-store" }),
+              fetch(`/at/${atAddress}`, { cache: "no-store" }),
+            ]);
+            const trade = tradeResponse.ok ? await tradeResponse.json() : null;
+            const at = atResponse.ok ? await atResponse.json() : null;
+            if (trade?.qortalAtAddress === offer.qortalAtAddress) {
+              offerBalances.current[offer.qortalAtAddress] = trade.qortBalance;
+              if (trade.mode !== "OFFERING") {
+                offeringTrades.current = offeringTrades.current.filter(
+                  (item) => item.qortalAtAddress !== offer.qortalAtAddress
+                );
+              }
+            }
+            return {
+              offer,
+              reason: whyOfferCannotBeBought(offer, trade, at, coin),
+            };
+          } catch {
+            return { offer, reason: "it couldn't be checked on the node" };
+          }
+        })
+      )
+    );
+    return checks.filter((check) => check.reason !== null);
+  };
 
   const initTradeOffersWebSocket = async (restarted = false) => {
     if (socketRef.current) return;
@@ -643,14 +766,30 @@ const columnDefs: ColDef[] = useMemo(() => {
       if (!tradeUpdates) return;
 
       if(selectedCoinRef.current !== selectedCoin) return
+      const coinUpdates = tradeUpdates.filter(
+        (coin) => coin?.foreignBlockchain === selectedCoin
+      );
+      const newOffers = coinUpdates.filter((coin) => coin?.mode === 'OFFERING');
+      // An AT that left OFFERING (taken, redeemed, refunded or cancelled)
+      // leaves the list.
+      const closedAts = new Set(
+        coinUpdates
+          .filter((coin) => coin?.mode !== 'OFFERING')
+          .map((coin) => coin?.qortalAtAddress)
+      );
       offeringTrades.current = [
         ...offeringTrades.current?.filter(
-          (coin) => coin?.foreignBlockchain === selectedCoin && coin?.mode === 'OFFERING'
+          (coin) =>
+            coin?.foreignBlockchain === selectedCoin &&
+            coin?.mode === 'OFFERING' &&
+            !closedAts.has(coin?.qortalAtAddress)
         ),
-        ...tradeUpdates.filter(
-          (coin) => coin?.foreignBlockchain === selectedCoin && coin?.mode === 'OFFERING'
-        ),
+        ...newOffers,
       ];
+      checkOfferBalances(
+        newOffers.map((coin) => coin?.qortalAtAddress),
+        selectedCoin
+      );
       restarted = false;
       processOffersWithPresence();
     };
@@ -730,7 +869,11 @@ const columnDefs: ColDef[] = useMemo(() => {
     setTimeout(() => {
       initTradeOffersWebSocket();
     }, 500);
+    const intervalOfferBalances = setInterval(() => {
+      refreshOfferBalances(selectedCoin);
+    }, 150000);
     return () => {
+      clearInterval(intervalOfferBalances);
       if (socketRef.current) {
         socketRef.current.close(1000, "forced");
       }
@@ -814,6 +957,25 @@ const columnDefs: ColDef[] = useMemo(() => {
       const listOfATs = offersWithKnownFees;
       if(listOfATs?.length === 0){
         throw new Error('No buy orders selected')
+      }
+      // The list can be out of date: read every offer again from the node,
+      // and buy nothing if one of them can't be bought.
+      const refusedOffers = await checkOffersBeforeBuy(listOfATs, selectedCoin);
+      if (refusedOffers.length > 0) {
+        processOffersWithPresence();
+        setIsShowBuyInProgress({
+          status: "error",
+          message: [
+            refusedOffers.length === 1
+              ? "Nothing was bought. This offer can't be bought:"
+              : "Nothing was bought. These offers can't be bought:",
+            ...refusedOffers.map(
+              ({ offer, reason }) =>
+                `${offer.qortAmount} QORT for ${offer.foreignAmount} ${getCoinLabel()}: ${reason}.`
+            ),
+          ].join("\n"),
+        });
+        return;
       }
       const response = await qortalRequestWithTimeout(
         {
@@ -1045,6 +1207,13 @@ const columnDefs: ColDef[] = useMemo(() => {
 
       )} */}
       </div>
+      {hiddenUnbackedCount > 0 && (
+        <Typography sx={{ fontSize: "14px", color: "gray", marginTop: "10px" }}>
+          {hiddenUnbackedCount === 1
+            ? "1 offer is hidden: its trade AT doesn't hold the QORT it offers."
+            : `${hiddenUnbackedCount} offers are hidden: their trade ATs don't hold the QORT they offer.`}
+        </Typography>
+      )}
       <div
         style={{
           height: "150px",
@@ -1356,7 +1525,9 @@ const columnDefs: ColDef[] = useMemo(() => {
                   {` Failed to submit buy order.`}
                 </Typography>
                 <Spacer height="20px" />
-                <Typography>{isShowBuyInProgress?.message}</Typography>
+                <Typography sx={{ whiteSpace: "pre-line" }}>
+                  {isShowBuyInProgress?.message}
+                </Typography>
               </Box>
             )}
             {isShowBuyInProgress?.status === "success" && (
